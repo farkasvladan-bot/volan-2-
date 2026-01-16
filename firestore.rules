@@ -1,0 +1,88 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Helper funkce
+    function isAuth() {
+      return request.auth != null;
+    }
+    
+    function isAdmin() {
+      return isAuth() && 
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+    
+    function isPresident() {
+      return isAuth() && 
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'president';
+    }
+    
+    function isDirector() {
+      return isAuth() && 
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'director';
+    }
+    
+    function isMyDirector(userDirectorId) {
+      return isDirector() && userDirectorId == request.auth.uid;
+    }
+    
+    function isVP(branchId) {
+      return isAuth() && 
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'vp' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.branchId == branchId;
+    }
+    
+    function isBranchMember(branchId) {
+      return isAuth() && 
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.branchId == branchId;
+    }
+    
+    // Users
+    match /users/{userId} {
+      allow read: if isAuth() && (
+        request.auth.uid == userId ||           // Vlastní
+        isAdmin() ||                            // Admin vše
+        isPresident() ||                        // Prezident vše
+        isMyDirector(get(/databases/$(database)/documents/users/$(userId)).data.directorId) ||  // Ředitel své
+        (isVP(get(/databases/$(database)/documents/users/$(userId)).data.branchId))            // VP své pobočky
+      );
+      allow write: if isAdmin();
+    }
+    
+    // Branches
+    match /branches/{branchId} {
+      allow read: if isAuth() && (
+        isAdmin() ||                            // Admin vše
+        isPresident() ||                        // Prezident vše
+        isMyDirector(resource.data.directorId) || // Ředitel své
+        isVP(branchId) ||                       // VP své pobočky
+        isBranchMember(branchId)                // Makléř své pobočky
+      );
+      allow write: if isAdmin() || isMyDirector(resource.data.directorId);  // Admin nebo Ředitel
+    }
+    
+    // Calls
+    match /calls/{callId} {
+      allow read: if isAuth() && (
+        resource.data.userId == request.auth.uid ||  // Vlastní
+        isAdmin() ||                                 // Admin vše
+        isPresident() ||                             // Prezident vše
+        isMyDirector(get(/databases/$(database)/documents/users/$(resource.data.userId)).data.directorId) ||  // Ředitel své pobočky
+        isVP(resource.data.branchId)                 // VP své pobočky
+      );
+      allow create: if isAuth() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+    
+    // Invoices - fakturuje se VP (pobočce)
+    match /invoices/{invoiceId} {
+      allow read: if isAuth() && (
+        isAdmin() ||                                 // Admin vše
+        isPresident() ||                             // Prezident vše
+        isMyDirector(get(/databases/$(database)/documents/branches/$(resource.data.branchId)).data.directorId) ||  // Ředitel své pobočky
+        isVP(resource.data.branchId)                 // VP své pobočky (fakturuje se jemu)
+      );
+      allow write: if isAdmin();
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "091225 Volan Robotič: AI Trenér studeného volání",
+  "description": "An advanced AI-powered training application for sales professionals to practice and improve their cold-calling skills in a realistic, simulated environment.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}

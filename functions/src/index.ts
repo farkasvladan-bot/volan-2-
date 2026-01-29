@@ -12,6 +12,59 @@ admin.initializeApp();
 // Initialize Google Cloud Storage
 const storage = new Storage();
 
+// Audit Log Helper
+const logAudit = async (
+  actorId: string, 
+  action: string, 
+  targetType: 'user' | 'branch' | 'system' | 'call', 
+  targetId: string, 
+  details: any
+) => {
+  try {
+    await admin.firestore().collection('audit_logs').add({
+      timestamp: admin.firestore.FieldValue.serverTimestamp(),
+      actorId,
+      action,
+      targetType,
+      targetId,
+      details
+    });
+    console.log(`🛡️ Audit: ${action} by ${actorId} on ${targetType}/${targetId}`);
+  } catch (error) {
+    console.error('❌ Audit Log Failed:', error);
+  }
+};
+
+// Helper: Získání dat uživatele s podporou Linked Accounts (Smart Lookup)
+const getUserData = async (userId: string): Promise<{ ref: admin.firestore.DocumentReference, data: admin.firestore.DocumentData }> => {
+  // 1. Zkusit přímé ID (Standardní flow)
+  const userRef = admin.firestore().collection('users').doc(userId);
+  const userDoc = await userRef.get();
+  
+  if (userDoc.exists) {
+    return { ref: userRef, data: userDoc.data()! };
+  }
+
+  // 2. Zkusit Linked Account (Pokud se přihlašuje přes Google ID, ale má účet pod jiným ID)
+  // Toto řeší problém, kdy Invite Code vytvoří účet s random ID, a pak se k němu připne Auth UID
+  const linkedSnapshot = await admin.firestore().collection('users')
+    .where('authUid', '==', userId)
+    .limit(1)
+    .get();
+
+  if (!linkedSnapshot.empty) {
+    const doc = linkedSnapshot.docs[0];
+    console.log(`Smart Lookup: User found via authUid link (AuthID: ${userId} -> DocID: ${doc.id})`);
+    return { ref: doc.ref, data: doc.data() };
+  }
+
+  // 3. Nenalezen
+  throw new functions.https.HttpsError(
+    "failed-precondition", // Změna z 'not-found' na detailnější chybu
+    "Váš účet není aktivní nebo není přiřazen k pobočce. Kontaktujte administrátora."
+  );
+};
+
 // Helper: Ověření Firebase Auth tokenu
 const verifyAuth = async (context: functions.https.CallableContext): Promise<string> => {
   if (!context.auth) {
@@ -26,8 +79,9 @@ const verifyAuth = async (context: functions.https.CallableContext): Promise<str
 // Helper: Ověření, že uživatel je Admin
 const verifyAdmin = async (context: functions.https.CallableContext): Promise<string> => {
   const userId = await verifyAuth(context);
-  const userDoc = await admin.firestore().collection('users').doc(userId).get();
-  if (!userDoc.exists || userDoc.data()?.role !== 'admin') {
+  const { data } = await getUserData(userId); // Use Smart Lookup
+  
+  if (data.role !== 'admin') {
     throw new functions.https.HttpsError(
       "permission-denied",
       "Pouze Admin může provést tuto akci."
@@ -39,11 +93,9 @@ const verifyAdmin = async (context: functions.https.CallableContext): Promise<st
 // Helper: Ověření, že uživatel je Admin nebo Ředitel
 const verifyAdminOrDirector = async (context: functions.https.CallableContext): Promise<string> => {
   const userId = await verifyAuth(context);
-  const userDoc = await admin.firestore().collection('users').doc(userId).get();
-  if (!userDoc.exists) {
-    throw new functions.https.HttpsError("not-found", "User dokument neexistuje");
-  }
-  const role = userDoc.data()?.role;
+  const { data } = await getUserData(userId); // Use Smart Lookup
+
+  const role = data.role;
   if (role !== 'admin' && role !== 'director') {
     throw new functions.https.HttpsError(
       "permission-denied",
@@ -67,12 +119,7 @@ const getGeminiApiKey = (): string => {
 
 // Helper: Kontrola týdenního limitu
 const checkWeeklyLimit = async (userId: string): Promise<void> => {
-  const userDoc = await admin.firestore().collection('users').doc(userId).get();
-  if (!userDoc.exists) {
-    throw new functions.https.HttpsError('not-found', 'User not found');
-  }
-
-  const userData = userDoc.data()!;
+  const { data: userData } = await getUserData(userId); // Use Smart Lookup
   
   // 1. Bypass limits for Management (Centrala)
   if (['admin', 'president', 'director'].includes(userData.role)) {
@@ -210,6 +257,9 @@ export const startCall = functions.https.onCall(async (data, context) => {
     //   createdAt: admin.firestore.FieldValue.serverTimestamp(),
     // });
 
+    // 6. Audit Log
+    await logAudit(userId, 'START_CALL', 'call', sessionId, { scenarioId, difficulty });
+
     return {
       success: true,
       sessionId,
@@ -252,11 +302,7 @@ export const endCall = functions.https.onCall(async (data, context) => {
     await checkWeeklyLimit(userId);
     
     // 4. Načíst User dokument (pro branchId, tenantId, presidentId, directorId)
-    const userDoc = await admin.firestore().collection('users').doc(userId).get();
-    if (!userDoc.exists) {
-      throw new functions.https.HttpsError('not-found', 'User dokument neexistuje');
-    }
-    const userData = userDoc.data()!;
+    const { data: userData } = await getUserData(userId); // Use Smart Lookup
     
     // 5. Vytvořit CallRecord
     const callRef = admin.firestore().collection('calls').doc();
@@ -317,6 +363,9 @@ export const endCall = functions.https.onCall(async (data, context) => {
 
     await updateWeeklyStats(userId, userData.branchId || 'HEADQUARTERS', duration, cost, effectiveBilledAmount);
     
+    // 8. Audit Log
+    await logAudit(userId, 'END_CALL', 'call', callRef.id, { duration, score, cost, billedAmount });
+
     return {
       success: true,
       callId: callRef.id,
@@ -368,8 +417,8 @@ export const analyzeCall = functions.https.onCall(async (data, context) => {
     // 4. Ověřit vlastnictví hovoru
     if (callData.userId !== userId) {
       // Admin může analyzovat jakýkoliv hovor
-      const userDoc = await admin.firestore().collection('users').doc(userId).get();
-      if (!userDoc.exists || userDoc.data()?.role !== 'admin') {
+      const { data: userData } = await getUserData(userId); // Use Smart Lookup
+      if (userData.role !== 'admin') {
         throw new functions.https.HttpsError('permission-denied', 'Nemáte oprávnění analyzovat tento hovor');
       }
     }
@@ -591,15 +640,38 @@ export const onUserCreate = functions.auth.user().onCreate(async (user) => {
 });
 
 /**
+ * Cloud Function: Audit Log Login
+ * Triggered by onUserLogin
+ */
+const logLoginAudit = async (userId: string) => {
+    await logAudit(userId, 'LOGIN', 'user', userId, {});
+};
+
+/**
  * Cloud Function: Aktualizace lastLoginAt při každém přihlášení
  */
-export const onUserLogin = functions.auth.user().beforeSignIn(async (user) => {
+/**
+ * Cloud Function: Zaznamenání přihlášení (Callable, voláno z frontendu)
+ * Nahrazuje beforeSignIn, který vyžaduje GCIP.
+ */
+export const logUserLogin = functions.https.onCall(async (data, context) => {
+  // 1. Ověřit Auth
+  const userId = await verifyAuth(context);
+  
   try {
-    await admin.firestore().collection('users').doc(user.uid).update({
+    // 2. Update lastLoginAt
+    await admin.firestore().collection('users').doc(userId).update({
       lastLoginAt: admin.firestore.FieldValue.serverTimestamp(),
     });
+
+    // 3. Async Audit LOG
+    await logLoginAudit(userId);
+    
+    return { success: true };
   } catch (error) {
-    console.error(`Error updating lastLoginAt for ${user.uid}:`, error);
+    console.error(`Error logging login for ${userId}:`, error);
+    // Don't throw to client, just log error
+    return { success: false };
   }
 });
 
@@ -656,6 +728,10 @@ export const createPresident = functions.https.onCall(async (data, context) => {
       // Pokračovat i když email selže
     }
     
+    // 6. Audit Log
+    const userId = await verifyAdmin(context); // Get admin ID for log
+    await logAudit(userId, 'CREATE_PRESIDENT', 'user', userRef.id, { email, displayName });
+
     return { success: true, userId: userRef.id, inviteCode };
   } catch (error: any) {
     console.error('createPresident error:', error);
@@ -673,8 +749,12 @@ export const createPresident = functions.https.onCall(async (data, context) => {
  */
 export const createDirector = functions.https.onCall(async (data, context) => {
   try {
-    // 1. Ověřit, že volající je Admin
-    await verifyAdmin(context);
+    // 1. Ověřit, že volající je Admin nebo Prezident
+    const userId = await verifyAuth(context);
+    const { data: userData } = await getUserData(userId);
+    if (userData.role !== 'admin' && userData.role !== 'president') {
+        throw new functions.https.HttpsError('permission-denied', 'Pouze Admin nebo Prezident může vytvořit ředitele');
+    }
     
     // 2. Validovat vstupní data
     const { email, displayName, presidentId } = data;
@@ -725,6 +805,9 @@ export const createDirector = functions.https.onCall(async (data, context) => {
       console.error('Error sending invite email:', emailError);
       // Pokračovat i když email selže
     }
+    
+    // 7. Audit Log
+    await logAudit(userId, 'CREATE_DIRECTOR', 'user', userRef.id, { email, displayName, presidentId });
     
     return { success: true, userId: userRef.id, inviteCode };
   } catch (error: any) {
@@ -787,23 +870,30 @@ export const linkAccount = functions.https.onCall(async (data, context) => {
       throw new functions.https.HttpsError('failed-precondition', 'Tento kód již byl použit');
     }
     
-    // 2. Najít dočasný účet (vytvořený při přihlášení)
-    const tempUserDoc = await admin.firestore().collection('users').doc(userId).get();
+    // 2. Najít dočasný účet (vytvořený při přihlášení) - Will be handled in transaction
+    // const tempUserDoc = await admin.firestore().collection('users').doc(userId).get();
     
     // 3. Spojení účtů (Merge)
     // Smažeme dočasný účet a aktualizujeme ten "firemní" o Auth ID
     
-    if (tempUserDoc.exists) {
-        await admin.firestore().collection('users').doc(userId).delete();
-        console.log(`Deleted temp user doc: ${userId}`);
-    }
+    // 3. Spojení účtů (Merge) - Transaction for safety
+    await admin.firestore().runTransaction(async (transaction) => {
+        // Delete temp doc if exists
+        const tempRef = admin.firestore().collection('users').doc(userId);
+        const tempSnap = await transaction.get(tempRef);
+        if (tempSnap.exists) {
+            transaction.delete(tempRef);
+        }
 
-    await userDoc.ref.update({
-      authUid: userId, // TOTO JE KLÍČOVÉ PRO PŘIHLÁŠENÍ - odkaz pro Auth user -> Firestore user
-      inviteCodeUsed: true,
-      lastLoginAt: admin.firestore.FieldValue.serverTimestamp(),
-      linkedEmail: context.auth!.token.email || null,
-      photoURL: context.auth!.token.picture || null // Přeneseme fotku z Google účtu
+        // Update target doc
+        transaction.update(userDoc.ref, {
+            authUid: userId, // KEY: Link Auth User -> Firestore User
+            inviteCodeUsed: true,
+            isActive: true, // Fix: Activate user immediately
+            lastLoginAt: admin.firestore.FieldValue.serverTimestamp(),
+            linkedEmail: context.auth!.token.email || null,
+            photoURL: context.auth!.token.picture || null
+        });
     });
     
     return { success: true, message: 'Účet úspěšně propojen a aktivován' };
@@ -837,48 +927,32 @@ export const createBranch = functions.https.onCall(async (data, context) => {
     const userId = context.auth!.uid;
     
     // 2. Validovat vstupní data
-    const { name, vpEmail, vpName, directorId } = data;
-    if (!name || !vpEmail || !vpName) {
-      throw new functions.https.HttpsError('invalid-argument', 'Chybí název pobočky, VP email nebo jméno');
+    const { name, directorId } = data;
+    if (!name) { // VP fields removed
+      throw new functions.https.HttpsError('invalid-argument', 'Chybí název pobočky');
     }
     
     // 3. Zkontrolovat, jestli ředitel existuje (pokud není Admin)
     let finalDirectorId = directorId;
     if (!finalDirectorId) {
       // Pokud není zadán, použít ID volajícího (musí být ředitel)
-      const userDoc = await admin.firestore().collection('users').doc(userId).get();
-      if (!userDoc.exists || userDoc.data()?.role !== 'director') {
+      const { data: directorDataMock } = await getUserData(userId);
+      if (directorDataMock.role !== 'director') {
         throw new functions.https.HttpsError('permission-denied', 'Pouze Admin nebo Ředitel může vytvořit pobočku');
       }
       finalDirectorId = userId;
     }
     
-    // 4. Zkontrolovat, jestli VP už neexistuje
-    const existingVP = await admin.firestore()
-      .collection('users')
-      .where('email', '==', vpEmail)
-      .limit(1)
-      .get();
-    
-    if (!existingVP.empty) {
-      throw new functions.https.HttpsError('already-exists', 'VP s tímto emailem již existuje');
-    }
-    
-    // 5. Načíst ředitelské údaje (pro presidentId)
-    const directorDoc = await admin.firestore().collection('users').doc(finalDirectorId).get();
-    const directorData = directorDoc.data()!;
-    const presidentId = directorData.presidentId || null;
-    
     // 6. Vytvořit Branch dokument
     const inviteCode = generateInviteCode(name);
     const branchRef = admin.firestore().collection('branches').doc();
     await branchRef.set({
-      tenantId: 'mm-reality', // nebo z kontextu
+      tenantId: 'mm-reality',
       directorId: finalDirectorId,
       name,
       inviteCode,
-      inviteCodeUsed: false, // Bude true po přihlášení VP
-      vpUserId: null, // Bude nastaveno po přihlášení VP
+      inviteCodeUsed: false,
+      vpUserId: null, // Zatím bez VP
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       settings: {
         weeklyLimitCalls: 80,
@@ -888,40 +962,13 @@ export const createBranch = functions.https.onCall(async (data, context) => {
       status: 'active',
     });
     
-    // 7. Vytvořit VP User dokument (ale VP ještě není přihlášený!)
-    const vpUserRef = admin.firestore().collection('users').doc();
-    await vpUserRef.set({
-      email: vpEmail, // Email jako field, ne jako ID!
-      displayName: vpName,
-      role: 'vp',
-      tenantId: 'mm-reality',
-      presidentId: presidentId,
-      directorId: finalDirectorId,
-      branchId: branchRef.id,
-      inviteCode: inviteCode, // Pro pozdější registraci
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      lastLoginAt: null,
-      isActive: false, // Bude aktivní až po přihlášení
-    });
-    
-    // 8. Aktualizovat Branch s vpUserId
-    await branchRef.update({
-      vpUserId: vpUserRef.id,
-    });
-    
-    // 9. Poslat pozvánkový email s kódem
-    try {
-      await sendInviteEmail(vpEmail, vpName, 'vp', inviteCode);
-    } catch (emailError: any) {
-      console.error('Error sending invite email:', emailError);
-      // Pokračovat i když email selže
-    }
+    // 7. Audit Log
+    await logAudit(userId, 'CREATE_BRANCH', 'branch', branchRef.id, { name, directorId: finalDirectorId });
     
     return {
       success: true,
       branchId: branchRef.id,
       inviteCode: inviteCode,
-      vpUserId: vpUserRef.id,
     };
   } catch (error: any) {
     console.error('createBranch error:', error);
@@ -930,6 +977,136 @@ export const createBranch = functions.https.onCall(async (data, context) => {
     }
     throw new functions.https.HttpsError('internal', 'Chyba při vytváření pobočky: ' + error.message);
   }
+});
+
+/**
+ * Cloud Function: Přidat VP k existující pobočce
+ */
+export const addVP = functions.https.onCall(async (data, context) => {
+    try {
+        const userId = await verifyAdminOrDirector(context);
+        const { branchId, email, displayName } = data;
+
+        if (!branchId || !email || !displayName) {
+            throw new functions.https.HttpsError('invalid-argument', 'Chybí branchId, email nebo jméno');
+        }
+
+        // 1. Check Branch
+        const branchRef = admin.firestore().collection('branches').doc(branchId);
+        const branchSnap = await branchRef.get();
+        if (!branchSnap.exists) {
+            throw new functions.https.HttpsError('not-found', 'Pobočka neexistuje');
+        }
+        const branchData = branchSnap.data()!;
+
+        // 2. Check if VP already exists (by email)
+        const existingVP = await admin.firestore()
+            .collection('users')
+            .where('email', '==', email)
+            .limit(1)
+            .get();
+
+        if (!existingVP.empty) {
+             throw new functions.https.HttpsError('already-exists', 'Uživatel s tímto emailem již existuje');
+        }
+
+        // 3. Create VP User
+        const inviteCode = branchData.inviteCode || generateInviteCode(branchData.name); // Reuse or gen
+        const vpUserRef = admin.firestore().collection('users').doc();
+        
+        // Find presidentId from Director
+        const directorDoc = await admin.firestore().collection('users').doc(branchData.directorId).get();
+        const presidentId = directorDoc.exists ? directorDoc.data()?.presidentId || null : null;
+
+        await vpUserRef.set({
+            email,
+            displayName,
+            role: 'vp',
+            tenantId: 'mm-reality',
+            presidentId,
+            directorId: branchData.directorId,
+            branchId: branchId,
+            inviteCode,
+            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            lastLoginAt: null,
+            isActive: false // Waits for linkAccount
+        });
+
+        // 4. Update Branch
+        await branchRef.update({
+            vpUserId: vpUserRef.id,
+            inviteCode // Ensure invite code is synced
+        });
+
+        // 5. Send Email
+        try {
+            await sendInviteEmail(email, displayName, 'vp', inviteCode);
+        } catch (e) {
+            console.error("Failed to send invite email", e);
+        }
+
+        // 6. Audit Log
+        await logAudit(userId, 'ADD_VP', 'branch', branchId, { vpUserId: vpUserRef.id, vpEmail: email, branchName: branchData.name });
+
+
+
+        return { success: true, userId: vpUserRef.id, inviteCode };
+
+    } catch (error: any) {
+        console.error('addVP error:', error);
+        if (error instanceof functions.https.HttpsError) throw error;
+        throw new functions.https.HttpsError('internal', error.message);
+    }
+});
+
+/**
+ * Cloud Function: Odebrat VP z pobočky
+ */
+export const removeVP = functions.https.onCall(async (data, context) => {
+    try {
+        const userId = await verifyAdminOrDirector(context);
+        const { branchId, vpUserId } = data;
+
+        if (!branchId || !vpUserId) {
+            throw new functions.https.HttpsError('invalid-argument', 'Missing fields');
+        }
+
+        const branchRef = admin.firestore().collection('branches').doc(branchId);
+        const branchDoc = await branchRef.get();
+        const branchData = branchDoc.exists ? branchDoc.data() : null;
+        
+        // 1. Unlink from Branch
+        await branchRef.update({
+            vpUserId: null
+        });
+
+        // 2. Deactivate User (Logical Delete)
+        // We don't delete the document to keep history, but we set isActive: false 
+        // and remove roles/branch links to prevent access
+        const vpUserRef = admin.firestore().collection('users').doc(vpUserId);
+        await vpUserRef.update({
+            isActive: false,
+            branchId: null, // Remove link so they don't see the dashboard
+            role: 'bývalý_vp' // Mark as former
+        });
+        
+        // Also revoke claims! (Handled by onUserUpdate automatically now)
+
+        // 3. Audit Log
+        await logAudit(
+            userId, 
+            'REMOVE_VP', 
+            'branch', 
+            branchId, 
+            { vpUserId, branchName: branchData?.name || 'Unknown' }
+        );
+
+        return { success: true };
+    } catch (error: any) {
+        console.error('removeVP error:', error);
+        if (error instanceof functions.https.HttpsError) throw error;
+        throw new functions.https.HttpsError('internal', error.message);
+    }
 });
 
 /**
@@ -942,11 +1119,7 @@ export const addMakler = functions.https.onCall(async (data, context) => {
     // 1. Ověřit, že volající je VP nebo ADMIN
     const userId = await verifyAuth(context);
     
-    const userDoc = await admin.firestore().collection('users').doc(userId).get();
-    if (!userDoc.exists) {
-        throw new functions.https.HttpsError('unauthenticated', 'Uživatel nenalezen');
-    }
-    const callerData = userDoc.data()!;
+    const { data: callerData } = await getUserData(userId); // Use Smart Lookup
     
     // Rozlišení role: Admin vs VP
     let targetBranchId: string;
@@ -982,13 +1155,37 @@ export const addMakler = functions.https.onCall(async (data, context) => {
     } 
     // B) VP LOGIC (Standard flow)
     else if (callerData.role === 'vp') {
-        if (!callerData.branchId || !callerData.directorId) {
-          throw new functions.https.HttpsError('failed-precondition', 'VP není správně přiřazen k pobočce');
-        }
         targetBranchId = callerData.branchId;
         targetDirectorId = callerData.directorId;
         targetPresidentId = callerData.presidentId || null;
         targetTenantId = callerData.tenantId || null;
+
+        // Self-healing: Pokud VP chybí branchId/directorId, zkusíme najít jeho pobočku
+        if (!targetBranchId || !targetDirectorId) {
+            console.warn(`VP ${userId} has missing branchId/directorId. Attempting recovery...`);
+            const branchesSnapshot = await admin.firestore().collection('branches')
+                .where('vpUserId', '==', userId)
+                .limit(1)
+                .get();
+            
+            if (!branchesSnapshot.empty) {
+                const branchDoc = branchesSnapshot.docs[0];
+                const branchData = branchDoc.data();
+                targetBranchId = branchDoc.id;
+                targetDirectorId = branchData.directorId; // Director z pobočky
+                targetTenantId = branchData.tenantId || 'mm-reality';
+                
+                // Update VP user doc to fix this permanently
+                await admin.firestore().collection('users').doc(userId).update({
+                    branchId: targetBranchId,
+                    directorId: targetDirectorId,
+                    tenantId: targetTenantId
+                });
+                console.log(`✅ VP ${userId} recovered. Linked to branch ${targetBranchId}`);
+            } else {
+                throw new functions.https.HttpsError('failed-precondition', 'VP není přiřazen k žádné pobočce (ani v profilu, ani v pobočkách)');
+            }
+        }
     } 
     else {
       throw new functions.https.HttpsError('permission-denied', 'Pouze VP nebo Admin může přidat makléře');
@@ -1036,6 +1233,9 @@ export const addMakler = functions.https.onCall(async (data, context) => {
       console.error('Error sending invite email:', emailError);
       // Pokračovat i když email selže
     }
+    
+    // 6. Audit Log
+    await logAudit(userId, 'ADD_MAKLER', 'branch', targetBranchId, { maklerId: maklerRef.id, maklerEmail: email, branchId: targetBranchId });
     
     return { success: true, userId: maklerRef.id, inviteCode };
     
@@ -1093,18 +1293,28 @@ const sendInviteEmail = async (email: string, displayName: string, role: string,
   
   const roleName = roleNameMap[role] || role;
   
-  const inviteInstructions = inviteCode 
+  const inviteInstructions = inviteCode
     ? `
-      <div style="background-color: #f0f9ff; padding: 15px; border-radius: 8px; border: 1px solid #bae6fd; margin: 20px 0;">
-        <h3 style="color: #0369a1; margin-top: 0;">🔑 Váš Zvací Kód: <span style="font-family: monospace; font-size: 1.2em; background: white; padding: 2px 6px; border-radius: 4px;">${inviteCode}</span></h3>
-        <p style="margin-bottom: 5px;"><strong>Jak se přihlásit:</strong></p>
-        <ol style="margin-top: 0; padding-left: 20px;">
-          <li>Jděte na <a href="https://volan-app.web.app">volan-app.web.app</a></li>
-          <li>Přihlaste se svým <strong>soukromým Gmailem</strong></li>
-          <li>Aplikace vás vyzve k zadání kódu</li>
-          <li>Zadejte: <strong>${inviteCode}</strong></li>
-        </ol>
-        <p style="font-size: 0.9em; color: #0284c7;">Tím se váš Gmail trvale propojí s tímto firemním profilem.</p>
+      <div style="background-color: #f0f9ff; padding: 20px; border-radius: 12px; border: 1px solid #bae6fd; margin: 20px 0; text-align: center;">
+        <h3 style="color: #0369a1; margin-top: 0;">Aktivujte svůj účet</h3>
+
+        <a href="https://volan-app.web.app/invite/${inviteCode}"
+           style="display: inline-block; background: #059669; color: white;
+                  padding: 14px 28px; border-radius: 8px; text-decoration: none;
+                  font-weight: bold; font-size: 16px; margin: 15px 0;">
+           🚀 Aktivovat účet jedním klikem
+        </a>
+
+        <p style="font-size: 0.85em; color: #64748b; margin-top: 15px;">
+           Po kliknutí se přihlaste svým <strong>soukromým Gmailem</strong> a účet bude automaticky propojen.
+        </p>
+
+        <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 20px 0;" />
+
+        <p style="font-size: 0.8em; color: #94a3b8; margin-bottom: 5px;">
+           Nebo zadejte kód ručně:
+        </p>
+        <code style="font-family: monospace; font-size: 1.1em; background: white; padding: 4px 10px; border-radius: 4px; border: 1px solid #e2e8f0;">${inviteCode}</code>
       </div>
     `
     : '';
@@ -1812,6 +2022,9 @@ export const updateUser = functions.https.onCall(async (data, context) => {
       }
     }
 
+    // 5. Audit Log
+    await logAudit(callerId, 'UPDATE_USER', 'user', userId, { updateData, targetRole: targetData?.role });
+
     return { success: true, message: 'User updated' };
   } catch (error: any) {
     console.error('updateUser error:', error);
@@ -1868,6 +2081,15 @@ export const toggleUserStatus = functions.https.onCall(async (data, context) => 
         }
     }
 
+    // 5. Audit Log
+    await logAudit(
+        callerId, 
+        isActive ? 'ACTIVATE_USER' : 'DEACTIVATE_USER', 
+        'user', 
+        userId, 
+        { userEmail: targetData?.email, userRole: targetData?.role }
+    );
+
     return { success: true, message: `User ${isActive ? 'activated' : 'deactivated'}` };
   } catch (error: any) {
     console.error('toggleUserStatus error:', error);
@@ -1912,6 +2134,10 @@ export const updateBranch = functions.https.onCall(async (data, context) => {
 
     // 4. Update
     await admin.firestore().collection('branches').doc(branchId).update(updateData);
+
+    
+    // 5. Audit Log
+    await logAudit(userId, 'UPDATE_BRANCH', 'branch', branchId, { updateData });
 
     return { success: true, message: 'Branch updated' };
   } catch (error: any) {
@@ -1965,7 +2191,16 @@ export const deleteBranch = functions.https.onCall(async (data, context) => {
         throw new functions.https.HttpsError('failed-precondition', 'Cannot delete branch because it has assigned users (Maklers/VP). Remove them first.');
     }
 
-    // 5. Delete (Hard Delete)
+    // 5. Audit Log (BEFORE Delete to capture data)
+    await logAudit(
+        userId, 
+        'DELETE_BRANCH', 
+        'branch', 
+        branchId, 
+        { branchName: branchData?.name || 'Unknown' }
+    );
+
+    // 6. Delete (Hard Delete)
     await admin.firestore().collection('branches').doc(branchId).delete();
 
     return { success: true, message: 'Branch deleted' };
@@ -1974,6 +2209,24 @@ export const deleteBranch = functions.https.onCall(async (data, context) => {
     if (error instanceof functions.https.HttpsError) throw error;
     throw new functions.https.HttpsError('internal', error.message);
   }
+});
+
+/**
+ * Audit Log: Client Event (Navigation/View)
+ */
+export const logClientEvent = functions.https.onCall(async (data, context) => {
+    try {
+        const userId = await verifyAuth(context);
+        const { action, targetType, targetId, details } = data;
+        
+        await logAudit(userId, action, targetType, targetId, details);
+        
+        return { success: true };
+    } catch (e) {
+        // Fail silently for client logging
+        console.error('Client logging failed:', e);
+        return { success: false };
+    }
 });
 
 /**
@@ -2237,3 +2490,59 @@ export const deleteAccount = functions.https.onCall(async (data, context) => {
     throw new functions.https.HttpsError('internal', 'Chyba při mazání účtu: ' + error.message);
   }
 });
+/**
+ * Trigger: Synchronizace Role a Pobočky do Auth Claims (Smart Auth)
+ * 
+ * Sleduje změny v kolekci 'users'. Pokud se změní klíčové pole (role, branchId, authUid),
+ * aktualizuje Custom Claims na Firebase Auth uživateli.
+ * 
+ * Tím zajistíme, že Security Rules (firestore.rules) budou fungovat
+ * i pro propojené účty, protože si data přečtou přímo z tokenu.
+ */
+export const onUserUpdate = functions.firestore
+    .document('users/{userId}')
+    .onWrite(async (change, context) => {
+        const newData = change.after.exists ? change.after.data() : null;
+        const oldData = change.before.exists ? change.before.data() : null;
+
+        if (!newData) return; // Smazání uživatele neřešíme (Auth smazat ručně)
+
+        // Získat Auth UID (buď je to přímo ID dokumentu, nebo pole authUid)
+        const docId = context.params.userId;
+        const targetAuthId = newData.authUid || (await isAuthUser(docId) ? docId : null);
+
+        if (!targetAuthId) return; // Není spojen s Auth uživatelem
+
+        // Check if claims need update
+        const claimsChanged = 
+            !oldData ||
+            newData.role !== oldData.role ||
+            newData.branchId !== oldData.branchId ||
+            newData.tenantId !== oldData.tenantId ||
+            newData.authUid !== oldData.authUid;
+
+        if (claimsChanged) {
+            console.log(`🔄 Syncing Claims for user ${targetAuthId} (Doc: ${docId})`);
+            try {
+                await admin.auth().setCustomUserClaims(targetAuthId, {
+                    role: newData.role,
+                    branchId: newData.branchId || null,
+                    tenantId: newData.tenantId || null,
+                    firestoreId: docId // Store link to Firestore Doc
+                });
+                console.log(`✅ Claims synced: role=${newData.role}, branch=${newData.branchId}`);
+            } catch (error) {
+                console.error("❌ Failed to sync claims:", error);
+            }
+        }
+    });
+
+// Helper to check if string looks like Auth UID (simple check)
+async function isAuthUser(uid: string): Promise<boolean> {
+    try {
+        await admin.auth().getUser(uid);
+        return true;
+    } catch {
+        return false;
+    }
+}

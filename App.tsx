@@ -2,7 +2,7 @@
 import React, { useState, useEffect, lazy, Suspense } from 'react';
 import { AppView, CallConfig, CallRecord, Profession, Scenario, UserTier, AnalysisResult, User as AppUser, UserRole } from './types';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
-import { auth, isFirebaseConfigured, db } from './firebaseConfig';
+import { auth, isFirebaseConfigured, db, logFrontendAction } from './firebaseConfig';
 import { doc, getDoc, collection, addDoc, serverTimestamp, setDoc, query, where, getDocs } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import Sidebar from './components/Sidebar';
@@ -64,12 +64,14 @@ const App: React.FC = () => {
   const [showInviteInput, setShowInviteInput] = useState(false);
   const [inviteCode, setInviteCode] = useState('');
   const [linking, setLinking] = useState(false);
+  const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(null); // Kód z URL
 
   // -- APP STATE --
   const [currentView, setCurrentView] = useState<AppView>(AppView.Dashboard);
   const [activeConfig, setActiveConfig] = useState<CallConfig | null>(null);
   
   // -- VIEWING MODE STATE (pro prokliky mezi dashboardy) --
+  const [viewingPresidentId, setViewingPresidentId] = useState<string | null>(null);
   const [viewingDirectorId, setViewingDirectorId] = useState<string | null>(null);
   const [viewingBranchId, setViewingBranchId] = useState<string | null>(null);
   const [viewingMaklerId, setViewingMaklerId] = useState<string | null>(null);
@@ -116,7 +118,21 @@ const App: React.FC = () => {
   const userTier = UserTier.Free; // Pilot = Free tier
 
   // -- EFFECTS --
-  
+
+  // INVITE LINK: Detekce kódu z URL při načtení stránky
+  useEffect(() => {
+    const path = window.location.pathname;
+    const match = path.match(/^\/invite\/([A-Z0-9-]+)$/i);
+    if (match) {
+      const code = match[1].toUpperCase();
+      console.log('📧 Invite link detected:', code);
+      setPendingInviteCode(code);
+      setInviteCode(code); // Pre-fill formulář
+      // Clean URL bez reloadu (zachová historii)
+      window.history.replaceState({}, '', '/');
+    }
+  }, []);
+
   // Firebase Auth state listener (prioritní)
   useEffect(() => {
       if (!isFirebaseConfigured()) {
@@ -136,6 +152,15 @@ const App: React.FC = () => {
               setLoadError(null); // Reset error on new auth state
               setCurrentUser(user);
               setIsAuthenticated(true);
+
+              // AUDIT LOG: Log Login & Update Last Login (Fire & Forget)
+              if (isFirebaseConfigured()) {
+                  try {
+                      const functions = getFunctions();
+                      const logLoginFn = httpsCallable(functions, 'logUserLogin');
+                      logLoginFn().catch(e => console.warn('Login log failed:', e));
+                  } catch (e) { console.warn('Login log init failed', e); }
+              }
               
               // Načti User dokument z Firestore (role, branchId, atd.)
               if (!db) {
@@ -205,6 +230,40 @@ const App: React.FC = () => {
 
       return () => unsubscribe();
   }, []);
+
+  // -- AUDIT LOGGING: Navigation --
+  useEffect(() => {
+      if (isAuthenticated && currentUser) {
+          // Log general view change (less detailed)
+          logFrontendAction('VIEW_CHANGE', 'app', 'navigation', { view: currentView });
+      }
+  }, [currentView, isAuthenticated]);
+
+  // INVITE LINK: Auto-link účtu pokud přišel z invite linku
+  useEffect(() => {
+      if (pendingInviteCode && showInviteInput && isAuthenticated && !linking) {
+          console.log('🔗 Auto-linking account with code:', pendingInviteCode);
+          // Automaticky spustit propojení
+          const autoLink = async () => {
+              setLinking(true);
+              try {
+                  const functions = getFunctions();
+                  const linkAccountFn = httpsCallable(functions, 'linkAccount');
+                  await linkAccountFn({ inviteCode: pendingInviteCode });
+                  console.log('✅ Auto-link successful!');
+                  // Reload pro načtení uživatelských dat
+                  window.location.reload();
+              } catch (error: any) {
+                  console.error('❌ Auto-link failed:', error);
+                  // Při chybě nechat uživatele zadat kód ručně
+                  setPendingInviteCode(null);
+                  setLinking(false);
+                  alert('Automatické propojení selhalo: ' + (error.message || 'Neznámá chyba') + '\n\nZadejte kód ručně.');
+              }
+          };
+          autoLink();
+      }
+  }, [pendingInviteCode, showInviteInput, isAuthenticated, linking]);
 
   // --- DIAGNOSTIC UI (Enhanced) ---
 
@@ -346,6 +405,7 @@ const App: React.FC = () => {
       setCurrentView(view);
       // Reset viewing mode při změně view
       if (view !== AppView.Dashboard) {
+          setViewingPresidentId(null);
           setViewingDirectorId(null);
           setViewingBranchId(null);
           setViewingMaklerId(null);
@@ -353,14 +413,26 @@ const App: React.FC = () => {
   };
 
   // Callbacky pro prokliky mezi dashboardy
+  const handleViewPresident = (presidentId: string) => {
+      logFrontendAction('VIEW_PRESIDENT_DASHBOARD', 'user', presidentId, { role: userRole });
+      setViewingPresidentId(presidentId);
+      setViewingDirectorId(null);
+      setViewingBranchId(null);
+      setViewingMaklerId(null);
+      setCurrentView(AppView.Dashboard);
+  };
+
   const handleViewDirector = (directorId: string) => {
+      logFrontendAction('VIEW_DIRECTOR_DASHBOARD', 'user', directorId, { role: userRole });
       setViewingDirectorId(directorId);
+      setViewingPresidentId(null); // Clear others
       setViewingBranchId(null);
       setViewingMaklerId(null);
       setCurrentView(AppView.Dashboard);
   };
 
   const handleViewBranch = (branchId: string) => {
+      logFrontendAction('VIEW_BRANCH_DASHBOARD', 'branch', branchId, { role: userRole });
       setViewingBranchId(branchId);
       setViewingDirectorId(null);
       setViewingMaklerId(null);
@@ -368,6 +440,7 @@ const App: React.FC = () => {
   };
 
   const handleViewMakler = (maklerId: string) => {
+      logFrontendAction('VIEW_MAKLER_DASHBOARD', 'user', maklerId, { role: userRole });
       setViewingMaklerId(maklerId);
       setViewingDirectorId(null);
       setViewingBranchId(null);
@@ -375,6 +448,7 @@ const App: React.FC = () => {
   };
 
   const handleBackToMyDashboard = () => {
+      setViewingPresidentId(null);
       setViewingDirectorId(null);
       setViewingBranchId(null);
       setViewingMaklerId(null);
@@ -542,7 +616,19 @@ const App: React.FC = () => {
       switch (currentView) {
           case AppView.Dashboard:
               // VIEWING MODE: Pokud je nastaven viewing mode, zobraz příslušný dashboard
-              if (viewingDirectorId && db) {
+              if (viewingPresidentId && db) {
+                   // Zobraz PresidentDashboard s konkrétním prezidentem
+                   return (
+                       <PresidentDashboard 
+                           user={appUser} 
+                           onNavigate={handleNavigate}
+                           viewingPresidentId={viewingPresidentId}
+                           onViewDirector={handleViewDirector}
+                           onViewBranch={handleViewBranch}
+                           onViewMakler={handleViewMakler}
+                       />
+                   );
+              } else if (viewingDirectorId && db) {
                   // Zobraz DirectorDashboard s konkrétním ředitelem
                   return (
                       <DirectorDashboard 
@@ -584,7 +670,16 @@ const App: React.FC = () => {
               console.log('Rendering Dashboard for Effective Role:', effectiveRole);
 
               if (effectiveRole === 'admin') {
-                  return <AdminDashboard user={appUser} onNavigate={handleNavigate} onViewBranch={handleViewBranch} onViewDirector={handleViewDirector} />;
+                  return (
+                      <AdminDashboard 
+                          user={appUser} 
+                          onNavigate={handleNavigate} 
+                          onViewPresident={handleViewPresident} // NEW
+                          onViewBranch={handleViewBranch} 
+                          onViewDirector={handleViewDirector}
+                          onViewMakler={handleViewMakler} 
+                      />
+                  );
               } else if (effectiveRole === 'president' && appUser) {
                   return (
                       <PresidentDashboard 
@@ -629,13 +724,22 @@ const App: React.FC = () => {
               const viewCallId = sessionStorage.getItem('volan_view_call_id');
               if (viewCallId) {
                   sessionStorage.removeItem('volan_view_call_id');
-                  const specificRecord = history.find(h => h.id === viewCallId);
-                  if (specificRecord) {
-                      setCurrentAnalysisId(specificRecord.id);
+                  // We only rely on state update, we don't force it here as it might conflict with handleEndCall flow
+                  if (currentAnalysisId !== viewCallId) {
+                      setCurrentAnalysisId(viewCallId);
                   }
               }
-              const record = history.find(h => h.id === currentAnalysisId) || history[0];
+              
+              const record = history.find(h => h.id === currentAnalysisId);
+              
+              // RACE CONDITION FIX: If we act expect to be analyzing (currentAnalysisId set) but record not found yet, 
+              // it means state update is lagging. Show spinner instead of fallback to wrong call.
+              if (currentAnalysisId && !record) {
+                  return <LoadingSpinner />;
+              }
+              
               if (!record) return <Dashboard history={history} onNavigate={handleNavigate} onClearHistory={handleClearHistory} />;
+              
               // KEY PROP ADDED: Forces component remount when record changes, preventing state staleness
               return (
                 <CallAnalysis 
@@ -698,14 +802,15 @@ const App: React.FC = () => {
             <div className="ml-20 lg:ml-24 flex flex-col min-h-[100dvh] pb-8" style={{ paddingBottom: 'env(safe-area-inset-bottom, 2rem)' }}>
                 
                 {/* GOD MODE / IMPERSONATION BANNER */}
-                {(viewingDirectorId || viewingBranchId || viewingMaklerId) && (
+                {(viewingPresidentId || viewingDirectorId || viewingBranchId || viewingMaklerId) && (
                     <div className="bg-amber-100 border-b border-amber-200 px-6 py-3 flex items-center justify-between shadow-sm sticky top-0 z-40">
                          <div className="flex items-center gap-3 text-amber-900">
                              <span className="text-xl">👁️</span>
-                             <div className="flex flex-col md:flex-row md:items-center md:gap-2">
+                              <div className="flex flex-col md:flex-row md:items-center md:gap-2">
                                  <span className="font-bold uppercase tracking-wider text-xs md:text-sm text-amber-700">Impersonation Mode</span>
                                  <span className="font-bold">
-                                     {viewingDirectorId ? 'Pohled Ředitele' : 
+                                     {viewingPresidentId ? 'Pohled Prezidenta' :
+                                      viewingDirectorId ? 'Pohled Ředitele' : 
                                       viewingBranchId ? 'Pohled VP / Pobočky' : 
                                       'Detail Makléře'}
                                  </span>

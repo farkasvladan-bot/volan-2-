@@ -162,7 +162,7 @@ export const useCallSession = (
     options?: UseCallSessionOptions
 ) => {
     // --- STATE ---
-    const [status, setStatus] = useState<'connecting' | 'active' | 'ending' | 'error'>('connecting');
+    const [status, setStatus] = useState<'connecting' | 'active' | 'ending' | 'error' | 'mic_denied'>('connecting');
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
     const [duration, setDuration] = useState(0);
     const [isSpeaking, setIsSpeaking] = useState(false);
@@ -421,6 +421,7 @@ export const useCallSession = (
                 let apiKey = '';
                 
                 // 1. Zkusíme získat klíč přes Backend Proxy (Bezpečné)
+                let lastProxyError: Error | null = null;
                 try {
                     // Kontrola, jestli máme funkci definovanou
                     if (functions) {
@@ -437,8 +438,8 @@ export const useCallSession = (
                          }
                     }
                 } catch (proxyError: any) {
-                    console.warn("⚠️ Proxy ověření selhalo (nevadí, pokud máte lokální klíč):", proxyError.message);
-                    // Pokud selže proxy, nevadí - zkusíme fallback
+                    console.warn("⚠️ Proxy ověření selhalo:", proxyError.message);
+                    lastProxyError = proxyError;
                 }
 
                 // 2. Fallback: Lokální Environment variable (pro vývoj)
@@ -455,7 +456,11 @@ export const useCallSession = (
                 }
 
                 if (!apiKey) {
-                     throw new Error("Kritická chyba: Chybí API klíč. Server ho neposkytl a není nastaven v .env (VITE_GEMINI_API_KEY).");
+                     // Pokud máme chybu ze serveru, zobrazíme ji. Jinak obecnou.
+                     if (lastProxyError) {
+                         throw new Error(`Chyba serveru: ${lastProxyError.message}`);
+                     }
+                     throw new Error("Kritická chyba: Chybí API klíč. Server ho neposkytl a není nastaven v .env.");
                 }
 
                 const ai = new GoogleGenAI({ apiKey });
@@ -687,8 +692,12 @@ export const useCallSession = (
             } catch (err: any) {
                 console.error("Connection failed:", err);
                 if (isMounted) {
-                    setErrorMessage(err.message || "Nepodařilo se navázat spojení.");
-                    setStatus('error');
+                    if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError' || err.message?.includes('permission')) {
+                        setStatus('mic_denied');
+                    } else {
+                        setErrorMessage(err.message || "Nepodařilo se navázat spojení.");
+                        setStatus('error');
+                    }
                 }
             }
         };

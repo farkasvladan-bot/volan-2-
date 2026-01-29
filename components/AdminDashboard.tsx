@@ -1,22 +1,25 @@
 import React, { useState, useEffect } from 'react';
 import { AppView, User, Branch, Invoice } from '../types';
 import { db } from '../firebaseConfig';
-import { collection, query, where, getDocs, addDoc, serverTimestamp } from 'firebase/firestore';
+import { collection, query, where, getDocs, addDoc, serverTimestamp, orderBy, limit } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import PromptEditor from './admin/PromptEditor';
 
 interface AdminDashboardProps {
     user?: User | null;
     onNavigate: (view: AppView) => void;
+    onViewPresident?: (presidentId: string) => void; // NEW
     onViewBranch?: (branchId: string) => void;
     onViewDirector?: (directorId: string) => void;
     onViewMakler?: (maklerId: string) => void;
 }
 
-const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onViewBranch, onViewDirector, onViewMakler }) => {
+const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onViewBranch, onViewDirector, onViewMakler, onViewPresident }) => {
     const [presidents, setPresidents] = useState<User[]>([]);
     const [directors, setDirectors] = useState<User[]>([]);
     const [branches, setBranches] = useState<Branch[]>([]);
+    const [vps, setVps] = useState<User[]>([]); // NEW: Load VPs
+    const [auditLogs, setAuditLogs] = useState<any[]>([]); // Audit Logs
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null); // NEW ERROR STATE
     const [showPromptEditor, setShowPromptEditor] = useState(false);
@@ -45,6 +48,10 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
     // Create Branch form
     const [branchName, setBranchName] = useState('');
     const [selectedDirectorId, setSelectedDirectorId] = useState('');
+    
+    // Add VP form (New)
+    const [showAddVPModal, setShowAddVPModal] = useState(false);
+    const [selectedBranchForVP, setSelectedBranchForVP] = useState<string | null>(null);
     const [vpEmail, setVpEmail] = useState('');
     const [vpName, setVpName] = useState('');
     
@@ -55,6 +62,17 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
     const [editEmail, setEditEmail] = useState('');
     
     const [refreshKey, setRefreshKey] = useState(0);
+
+    // Refs for scrolling
+    const presidentsRef = React.useRef<HTMLDivElement>(null);
+    const directorsRef = React.useRef<HTMLDivElement>(null);
+    const branchesRef = React.useRef<HTMLDivElement>(null);
+
+    const scrollToSection = (ref: React.RefObject<HTMLDivElement>) => {
+        if (ref.current) {
+            ref.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+    };
 
     useEffect(() => {
         if (!db || !user || user.role !== 'admin') return;
@@ -96,6 +114,18 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
                     id: doc.id
                 })) as Branch[];
                 setBranches(branchesData);
+
+                // Načti VP
+                const vpsQuery = query(
+                    collection(db, 'users'),
+                    where('role', '==', 'vp')
+                );
+                const vpsSnapshot = await getDocs(vpsQuery);
+                const vpsData = vpsSnapshot.docs.map(doc => ({
+                    ...doc.data(),
+                    id: doc.id
+                })) as User[];
+                setVps(vpsData);
 
                 // Načti statistiky hovorů pro všechny pobočky
                 const callsQuery = query(collection(db, 'calls'));
@@ -237,22 +267,64 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
             const createBranchFunction = httpsCallable(functions, 'createBranch');
             const result = await createBranchFunction({ 
                 name: branchName,
-                vpEmail: vpEmail,
-                vpName: vpName,
                 directorId: selectedDirectorId
             });
             console.log('Branch created:', result.data);
-            alert(`Pobočka ${branchName} byla vytvořena. Pozvánkový kód: ${(result.data as any).inviteCode}`);
+            alert(`Pobočka ${branchName} byla vytvořena. Nyní k ní můžete přidat Vedoucího (VP).`);
             setShowCreateBranch(false);
             setBranchName('');
             setSelectedDirectorId('');
-            setVpEmail('');
-            setVpName('');
             // Trigger reload
             setRefreshKey(prev => prev + 1);
         } catch (error: any) {
             console.error('Error creating branch:', error);
             alert('Chyba: ' + (error.message || 'Neznámá chyba'));
+        }
+    };
+
+    const handleAddVP = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!selectedBranchForVP) return;
+
+        try {
+            const functions = getFunctions();
+            const addVPFn = httpsCallable(functions, 'addVP');
+            const result = await addVPFn({
+                branchId: selectedBranchForVP,
+                email: vpEmail,
+                displayName: vpName
+            });
+            
+            console.log('VP added:', result.data);
+            const data = result.data as any;
+            alert(`VP ${vpName} byl přidán.\nEmail: ${vpEmail}\n\n🔑 ZVACÍ KÓD: ${data.inviteCode}`);
+            
+            setShowAddVPModal(false);
+            setVpName('');
+            setVpEmail('');
+            setSelectedBranchForVP(null);
+            setRefreshKey(prev => prev + 1);
+        } catch (error: any) {
+             console.error('Error adding VP:', error);
+             alert('Chyba: ' + (error.message || 'Neznámá chyba'));
+        }
+    };
+
+    const handleRemoveVP = async (branchId: string, vpUserId: string, vpName: string) => {
+        if (!window.confirm(`Opravdu chcete odebrat VP "${vpName}" z pobočky? Uživatel bude deaktivován.`)) return;
+
+        try {
+            const functions = getFunctions();
+            const removeVPFn = httpsCallable(functions, 'removeVP');
+            await removeVPFn({ 
+                branchId: branchId,
+                vpUserId: vpUserId
+            });
+            alert('VP byl odebrán.');
+            setRefreshKey(prev => prev + 1);
+        } catch (error: any) {
+             console.error('Error removing VP:', error);
+             alert('Chyba: ' + error.message);
         }
     };
 
@@ -343,17 +415,41 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
 
                 {/* Statistiky */}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-                    <div className="bg-slate-50 rounded-xl p-4">
-                        <div className="text-2xl font-black text-slate-800">{presidents.length}</div>
-                        <div className="text-sm text-slate-600">Prezidentů</div>
+                    <div 
+                        className="bg-slate-50 rounded-xl p-4 cursor-pointer hover:bg-slate-100 transition-colors border border-transparent hover:border-slate-200"
+                        onClick={() => scrollToSection(presidentsRef)}
+                    >
+                        <div className="flex justify-between items-center">
+                            <div>
+                                <div className="text-2xl font-black text-slate-800">{presidents.length}</div>
+                                <div className="text-sm text-slate-600">Prezidentů</div>
+                            </div>
+                            <span className="text-lg opacity-50">↓</span>
+                        </div>
                     </div>
-                    <div className="bg-slate-50 rounded-xl p-4">
-                        <div className="text-2xl font-black text-slate-800">{directors.length}</div>
-                        <div className="text-sm text-slate-600">Ředitelů</div>
+                    <div 
+                        className="bg-slate-50 rounded-xl p-4 cursor-pointer hover:bg-slate-100 transition-colors border border-transparent hover:border-slate-200"
+                        onClick={() => scrollToSection(directorsRef)}
+                    >
+                        <div className="flex justify-between items-center">
+                            <div>
+                                <div className="text-2xl font-black text-slate-800">{directors.length}</div>
+                                <div className="text-sm text-slate-600">Ředitelů</div>
+                            </div>
+                            <span className="text-lg opacity-50">↓</span>
+                        </div>
                     </div>
-                    <div className="bg-slate-50 rounded-xl p-4">
-                        <div className="text-2xl font-black text-slate-800">{branches.length}</div>
-                        <div className="text-sm text-slate-600">Poboček</div>
+                    <div 
+                        className="bg-slate-50 rounded-xl p-4 cursor-pointer hover:bg-slate-100 transition-colors border border-transparent hover:border-slate-200"
+                        onClick={() => scrollToSection(branchesRef)}
+                    >
+                        <div className="flex justify-between items-center">
+                            <div>
+                                <div className="text-2xl font-black text-slate-800">{branches.length}</div>
+                                <div className="text-sm text-slate-600">Poboček</div>
+                            </div>
+                            <span className="text-lg opacity-50">↓</span>
+                        </div>
                     </div>
                 </div>
 
@@ -403,8 +499,95 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
                     </div>
                 )}
 
+                
+                {/* Sekce: Prezidenti (NEW) */}
+                <div className="mb-8" ref={presidentsRef}>
+                    <h2 className="text-xl font-bold text-slate-800 mb-4 flex items-center gap-2">
+                        <span>👑</span>
+                        <span>Prezidenti</span>
+                    </h2>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                        {presidents.map((president) => (
+                            <div key={president.id} className={`bg-white border rounded-2xl p-5 shadow-sm hover:shadow-md transition-shadow ${!president.isActive ? 'opacity-70 bg-slate-50 border-slate-300' : 'border-slate-200'}`}>
+                                <div className="flex justify-between items-start mb-3">
+                                    <div>
+                                        <h3 className="font-bold text-slate-900">{president.displayName}</h3>
+                                        <p className="text-sm text-slate-500">{president.email}</p>
+                                        
+                                        {/* Invite Code Display */}
+                                        {president.inviteCode && (
+                                            <div className="mt-2 inline-flex items-center gap-2 bg-purple-50 px-2 py-1 rounded-lg border border-purple-100">
+                                                <span className="text-xs font-bold text-purple-700">Kód:</span>
+                                                <code className={`text-sm font-mono font-black text-purple-800 bg-white px-2 rounded border border-purple-100 select-all ${president.inviteCodeUsed ? 'line-through opacity-50' : ''}`}>
+                                                    {president.inviteCode}
+                                                </code>
+                                                {president.inviteCodeUsed && <span title="Kód použit">✅</span>}
+                                                
+                                                {/* Invite Button */}
+                                                {!president.inviteCodeUsed && (
+                                                    <button
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            const subject = encodeURIComponent(`Pozvánka do aplikace Volání - Role: Prezident Sítě`);
+                                                            const body = encodeURIComponent(
+                                                                `Dobrý den,\n\nvytvořil jsem pro Vás účet s rolí PREZIDENT SÍTĚ.\n\n` +
+                                                                `1. Otevřete aplikaci zde: ${window.location.origin}\n` +
+                                                                `2. Přihlaste se přes Google.\n` +
+                                                                `3. Zadejte Váš unikátní vstupní kód: ${president.inviteCode}\n\n` +
+                                                                `Vítejte v týmu!`
+                                                            );
+                                                            window.open(`mailto:${president.email}?subject=${subject}&body=${body}`);
+                                                        }}
+                                                        className="text-xs bg-white hover:bg-purple-100 text-purple-700 px-2 py-1 rounded border border-purple-200 flex items-center gap-1 transition-colors"
+                                                        title="Odeslat pozvánku emailem"
+                                                    >
+                                                        ✉️
+                                                    </button>
+                                                )}
+                                            </div>
+                                        )}
+                                    </div>
+                                    <div className="bg-purple-100 text-purple-700 text-xs font-bold px-2 py-1 rounded-full">
+                                        PREZIDENT
+                                    </div>
+                                </div>
+                                <div className="mt-4 flex gap-2">
+                                     {onViewPresident && (
+                                        <button 
+                                            onClick={() => onViewPresident(president.id)}
+                                            className="flex-1 bg-purple-50 hover:bg-purple-100 text-purple-700 text-sm font-medium py-2 px-3 rounded-lg transition-colors flex items-center justify-center gap-2"
+                                            title="Zobrazit dashboard prezidenta"
+                                        >
+                                            <span>👁️</span> Pohled prezidenta
+                                        </button>
+                                     )}
+                                    <button 
+                                        onClick={() => openEditModal(president)}
+                                        className="bg-slate-100 hover:bg-slate-200 text-slate-600 p-2 rounded-lg transition-colors"
+                                        title="Upravit"
+                                    >
+                                        ✏️
+                                    </button>
+                                     <button 
+                                        onClick={() => handleToggleUserStatus(president)}
+                                        className={`p-2 rounded-lg transition-colors ${president.isActive ? 'bg-rose-100 hover:bg-rose-200 text-rose-700' : 'bg-emerald-100 hover:bg-emerald-200 text-emerald-700'}`}
+                                        title={president.isActive ? "Deaktivovat" : "Aktivovat"}
+                                    >
+                                        {president.isActive ? '⛔' : '✅'}
+                                    </button>
+                                </div>
+                            </div>
+                        ))}
+                        {presidents.length === 0 && (
+                            <div className="col-span-full text-center py-8 bg-slate-50 rounded-2xl border border-dashed border-slate-300 text-slate-500">
+                                Zatím žádní prezidenti. Vytvořte prvního níže.
+                            </div>
+                        )}
+                    </div>
+                </div>
+
                 {/* Sekce: Ředitelé (NEW) */}
-                <div className="mb-8">
+                <div className="mb-8" ref={directorsRef}>
                     <h2 className="text-xl font-bold text-slate-800 mb-4 flex items-center gap-2">
                         <span>👔</span>
                         <span>Ředitelé</span>
@@ -417,17 +600,18 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
                                         <h3 className="font-bold text-slate-900">{director.displayName}</h3>
                                         <p className="text-sm text-slate-500">{director.email}</p>
                                         {/* Invite Code Display */}
-                                        {director.inviteCode && !director.inviteCodeUsed && (
+                                        {/* Invite Code Display */}
+                                        {director.inviteCode && (
                                             <div className="mt-2 inline-flex items-center gap-2 bg-emerald-50 px-2 py-1 rounded-lg border border-emerald-100">
                                                 <span className="text-xs font-bold text-emerald-700">Zvací kód:</span>
-                                                <code className="text-sm font-mono font-black text-emerald-800 bg-white px-2 rounded border border-emerald-100 select-all cursor-text">
+                                                <code className={`text-sm font-mono font-black text-emerald-800 bg-white px-2 rounded border border-emerald-100 select-all ${director.inviteCodeUsed ? 'line-through opacity-50' : ''}`}>
                                                     {director.inviteCode}
                                                 </code>
-                                            </div>
-                                        )}
-                                        {director.inviteCodeUsed && (
-                                            <div className="mt-1 text-xs text-blue-500 font-medium flex items-center gap-1">
-                                                <span>✅</span> Účet propojen
+                                                {director.inviteCodeUsed && (
+                                                    <span className="text-xs text-blue-500 font-medium flex items-center gap-1" title="Kód již byl použit">
+                                                        ✅
+                                                    </span>
+                                                )}
                                             </div>
                                         )}
                                     </div>
@@ -470,7 +654,7 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
                     </div>
                 </div>
 
-                <div className="mb-8">
+                <div className="mb-8" ref={branchesRef}>
                     <h2 className="text-xl font-bold text-slate-800 mb-4 flex items-center gap-2">
                         <span>🏢</span>
                         <span>Pobočky</span>
@@ -478,11 +662,14 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
                     <div className="space-y-3">
                         {branches.map((branch) => {
                             const stats = branchStats[branch.id] || { calls: 0, cost: 0, revenue: 0 };
+                            // Find VP for this branch
+                            const vp = vps.find(v => v.branchId === branch.id) || (branch.vpUserId ? vps.find(v => v.id === branch.vpUserId) : undefined);
+
                             return (
                                 <div
                                     key={branch.id}
-                                    onClick={() => onViewBranch && onViewBranch(branch.id)}
                                     className="bg-white border border-slate-200 rounded-xl p-4 hover:shadow-md transition-shadow cursor-pointer"
+                                    onClick={() => onViewBranch && onViewBranch(branch.id)}
                                 >
                                     <div className="flex justify-between items-start">
                                         <div className="flex-1">
@@ -494,6 +681,85 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
                                                     </span>
                                                 )}
                                             </div>
+                                            
+                                            {/* VP INFO */}
+                                            <div className="mb-3 flex items-center gap-2" onClick={e => e.stopPropagation()}>
+                                                <span className="text-sm text-slate-500">VP:</span>
+                                                {vp ? (
+                                                    <div className="flex items-center gap-2 bg-slate-50 px-2 py-1 rounded border border-slate-200">
+                                                        <span className="text-sm font-medium text-slate-800">{vp.displayName}</span>
+                                                        
+                                                        {/* Invite Code Logic - UPRAVENO: Zobrazujeme status kódu */}
+                                                        {vp.inviteCode ? (
+                                                            <div className="flex items-center gap-2">
+                                                                <div className={`text-xs px-2 py-1 rounded font-mono border ${vp.inviteCodeUsed ? 'bg-slate-100 text-slate-400 border-slate-200 line-through' : 'bg-indigo-50 text-indigo-700 border-indigo-100'}`}>
+                                                                    {vp.inviteCode}
+                                                                </div>
+                                                                {!vp.inviteCodeUsed && (
+                                                                    <button
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation();
+                                                                            const subject = encodeURIComponent(`Pozvánka do aplikace Volání - Role: Vedoucí Pobočky (VP)`);
+                                                                            const body = encodeURIComponent(
+                                                                                `Dobrý den,\n\nzvu Vás do tréninkové aplikace Volání.\n\n` +
+                                                                                `1. Otevřete aplikaci zde: ${window.location.origin}\n` +
+                                                                                `2. Přihlaste se přes Google.\n` +
+                                                                                `3. Zadejte Váš unikátní vstupní kód: ${vp.inviteCode}\n\n` +
+                                                                                `Těšíme se na spolupráci!`
+                                                                            );
+                                                                            window.open(`mailto:${vp.email}?subject=${subject}&body=${body}`);
+                                                                        }}
+                                                                        className="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-2 py-1 rounded border border-slate-300 flex items-center gap-1 transition-colors"
+                                                                        title="Otevřít email s pozvánkou"
+                                                                    >
+                                                                        ✉️
+                                                                    </button>
+                                                                )}
+                                                                {vp.inviteCodeUsed && (
+                                                                    <span className="text-xs text-emerald-600 font-medium" title="Kód již byl použit">
+                                                                        ✅
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                        ) : (
+                                                            <span className="text-xs text-slate-400 italic">Bez kódu</span>
+                                                        )}
+
+                                                        <button
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                openEditModal(vp);
+                                                            }}
+                                                            className="p-1 hover:bg-slate-200 rounded text-slate-400 hover:text-slate-600 transition-colors"
+                                                            title="Upravit VP"
+                                                        >
+                                                            ✏️
+                                                        </button>
+                                                        <button
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                handleRemoveVP(branch.id, vp.id, vp.displayName);
+                                                            }}
+                                                            className="text-xs text-red-500 hover:text-red-700 font-bold px-1"
+                                                            title="Odebrat VP"
+                                                        >
+                                                            ✕
+                                                        </button>
+                                                    </div>
+                                                ) : (
+                                                    <button
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            setSelectedBranchForVP(branch.id);
+                                                            setShowAddVPModal(true);
+                                                        }}
+                                                        className="text-xs bg-emerald-100 hover:bg-emerald-200 text-emerald-700 font-bold px-2 py-1 rounded transition-colors"
+                                                    >
+                                                        + Přidat VP
+                                                    </button>
+                                                )}
+                                            </div>
+
                                             <div className="grid grid-cols-3 gap-4 text-sm">
                                                 <div>
                                                     <div className="text-slate-600">Hovorů</div>
@@ -712,30 +978,7 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
                                     className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
                                 />
                             </div>
-                            <div>
-                                <label className="block text-sm font-medium text-slate-700 mb-1">
-                                    VP - Jméno
-                                </label>
-                                <input
-                                    type="text"
-                                    value={vpName}
-                                    onChange={(e) => setVpName(e.target.value)}
-                                    required
-                                    className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
-                                />
-                            </div>
-                            <div>
-                                <label className="block text-sm font-medium text-slate-700 mb-1">
-                                    VP - Email
-                                </label>
-                                <input
-                                    type="email"
-                                    value={vpEmail}
-                                    onChange={(e) => setVpEmail(e.target.value)}
-                                    required
-                                    className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
-                                />
-                            </div>
+                            
                             <div className="flex gap-3">
                                 <button
                                     type="submit"
@@ -762,6 +1005,66 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
                 )}
 
                 
+
+                {/* AUDIT LOG SECTION (Big Brother) */}
+                <div className="mt-12 mb-8">
+                    <h2 className="text-2xl font-black text-slate-800 mb-4 flex items-center gap-2">
+                        🛡️ Audit Log <span className="text-sm font-normal text-slate-500">(Posledních 50 akcí)</span>
+                    </h2>
+                    
+                    <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse">
+                                <thead>
+                                    <tr className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500 uppercase tracking-wider">
+                                        <th className="p-4 font-bold">Čas</th>
+                                        <th className="p-4 font-bold">Akce</th>
+                                        <th className="p-4 font-bold">Aktér</th>
+                                        <th className="p-4 font-bold">Cíl</th>
+                                        <th className="p-4 font-bold">Detaily</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100 text-sm">
+                                    {auditLogs.length === 0 ? (
+                                        <tr>
+                                            <td colSpan={5} className="p-8 text-center text-slate-500">
+                                                Zatím žádné záznamy v logu.
+                                            </td>
+                                        </tr>
+                                    ) : (
+                                        auditLogs.map((log) => (
+                                            <tr key={log.id} className="hover:bg-slate-50 transition-colors">
+                                                <td className="p-4 text-slate-600 whitespace-nowrap">
+                                                    {log.timestamp?.toDate ? log.timestamp.toDate().toLocaleString('cs-CZ') : 'N/A'}
+                                                </td>
+                                                <td className="p-4 font-bold text-slate-800">
+                                                    <span className={`px-2 py-1 rounded text-xs border ${
+                                                        log.action.includes('DELETE') ? 'bg-red-50 text-red-700 border-red-100' :
+                                                        log.action.includes('CREATE') ? 'bg-emerald-50 text-emerald-700 border-emerald-100' :
+                                                        log.action.includes('UPDATE') ? 'bg-blue-50 text-blue-700 border-blue-100' :
+                                                        'bg-slate-100 text-slate-700 border-slate-200'
+                                                    }`}>
+                                                        {log.action}
+                                                    </span>
+                                                </td>
+                                                <td className="p-4 text-slate-600 font-mono text-xs">
+                                                    {log.actorId ? log.actorId.substring(0, 8) : 'System'}...
+                                                </td>
+                                                <td className="p-4 text-slate-600">
+                                                    <span className="font-bold">{log.targetType}</span> / <span className="font-mono text-xs">{log.targetId ? log.targetId.substring(0, 8) : ''}...</span>
+                                                </td>
+                                                <td className="p-4 text-slate-500 text-xs font-mono max-w-md truncate">
+                                                    {JSON.stringify(log.details)}
+                                                </td>
+                                            </tr>
+                                        ))
+                                    )}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+
                 {/* Edit User Modal */}
                 {showEditUserModal && editingUser && (
                     <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
@@ -801,6 +1104,60 @@ const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onNavigate, onVie
                                         className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg transition-colors"
                                     >
                                         Uložit změny
+                                    </button>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+                )}
+                {/* Add VP Modal */}
+                {showAddVPModal && (
+                    <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
+                        <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl">
+                            <h3 className="text-xl font-bold text-slate-800 mb-4">Přidat VP</h3>
+                            <form onSubmit={handleAddVP} className="space-y-4">
+                                <div>
+                                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                                        Jméno VP
+                                    </label>
+                                    <input
+                                        type="text"
+                                        value={vpName}
+                                        onChange={(e) => setVpName(e.target.value)}
+                                        required
+                                        className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                                        Email VP
+                                    </label>
+                                    <input
+                                        type="email"
+                                        value={vpEmail}
+                                        onChange={(e) => setVpEmail(e.target.value)}
+                                        required
+                                        className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                                    />
+                                </div>
+                                <div className="flex gap-3 mt-6">
+                                    <button
+                                        type="submit"
+                                        className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-4 rounded-lg transition-colors"
+                                    >
+                                        Přidat VP
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setShowAddVPModal(false);
+                                            setVpName('');
+                                            setVpEmail('');
+                                            setSelectedBranchForVP(null);
+                                        }}
+                                        className="flex-1 bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold py-2 px-4 rounded-lg transition-colors"
+                                    >
+                                        Zrušit
                                     </button>
                                 </div>
                             </form>

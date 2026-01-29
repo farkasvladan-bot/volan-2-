@@ -54,6 +54,55 @@ const CallScreen: React.FC<CallScreenProps> = ({ config, onEndCall, onAbort }) =
         );
     }
 
+    if (status === 'mic_denied') {
+        const isMobile = window.innerWidth < 768; // Simple check
+        const browser = navigator.userAgent.includes("Chrome") ? "Chrome" : "Safari";
+
+        return (
+            <div className="flex flex-col items-center justify-center h-full p-6 text-center animate-fade-in relative">
+                {/* Arrow pointing to address bar */}
+                <div className="absolute top-4 left-1/2 -translate-x-1/2 md:left-4 md:translate-x-0 md:top-4 text-emerald-500 animate-bounce">
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-12 h-12 rotate-180 md:rotate-[-45deg]"><path d="M3.478 2.404a.75.75 0 0 0-.926.941l2.432 7.905H13.5a.75.75 0 0 1 0 1.5H4.984l-2.432 7.905a.75.75 0 0 0 .926.94 60.519 60.519 0 0 0 18.445-8.986.75.75 0 0 0 0-1.218A60.517 60.517 0 0 0 3.478 2.404Z" /></svg>
+                </div>
+
+                <div className="bg-white border border-slate-200 rounded-3xl p-8 max-w-lg shadow-2xl relative z-10">
+                    <div className="w-20 h-20 bg-rose-100 rounded-full flex items-center justify-center mx-auto mb-6">
+                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-10 h-10 text-rose-500"><path d="M8.25 4.5a3.75 3.75 0 1 1 7.5 0v8.25a3.75 3.75 0 1 1-7.5 0V4.5Z" /><path d="M6 10.5a.75.75 0 0 1 .75.75v1.5a5.25 5.25 0 1 0 10.5 0v-1.5a.75.75 0 0 1 1.5 0v1.5a6.751 6.751 0 0 1-6 6.709v2.291h3a.75.75 0 0 1 0 1.5h-7.5a.75.75 0 0 1 0-1.5h3v-2.291a6.751 6.751 0 0 1-6-6.709v-1.5A.75.75 0 0 1 6 10.5Z" /></svg>
+                        {/* Strike through */}
+                        <div className="absolute w-12 h-1 bg-rose-500 rotate-45"></div>
+                    </div>
+
+                    <h3 className="text-2xl font-bold text-slate-800 mb-2">Povolte prosím mikrofon</h3>
+                    <p className="text-slate-600 mb-6">
+                        Bez mikrofonu si nezavoláme. Prohlížeč ho zablokoval.
+                    </p>
+
+                    <div className="bg-slate-50 rounded-xl p-4 text-left text-sm text-slate-700 mb-8 space-y-3">
+                        <div className="flex gap-3 items-start">
+                             <div className="bg-slate-200 w-6 h-6 rounded-full flex items-center justify-center font-bold text-xs shrink-0">1</div>
+                             <p>V adresním řádku nahoře klikněte naikonku <span className="font-bold">Zámečku 🔒</span> nebo <span className="font-bold">Nastavení ⚙️</span>.</p>
+                        </div>
+                        <div className="flex gap-3 items-start">
+                             <div className="bg-slate-200 w-6 h-6 rounded-full flex items-center justify-center font-bold text-xs shrink-0">2</div>
+                             <p>Najděte <span className="font-bold">Mikrofon</span> a přepněte na <span className="text-emerald-600 font-bold">Povolit</span>.</p>
+                        </div>
+                        <div className="flex gap-3 items-start">
+                             <div className="bg-slate-200 w-6 h-6 rounded-full flex items-center justify-center font-bold text-xs shrink-0">3</div>
+                             <p>Klikněte na tlačítko níže pro obnovení.</p>
+                        </div>
+                    </div>
+
+                    <button onClick={() => window.location.reload()} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-4 px-8 rounded-full shadow-lg transition-transform active:scale-95 text-lg">
+                        Zkusit znovu
+                    </button>
+                    
+                    <button onClick={onAbort} className="mt-4 text-slate-400 hover:text-slate-600 text-sm font-medium">
+                        Zrušit hovor
+                    </button>
+                </div>
+            </div>
+        );
+    }
     return (
         <div className="flex flex-col items-center justify-center h-full relative p-4">
             {/* SAFARI OVERLAY */}

@@ -1,7 +1,7 @@
 import { initializeApp, getApps, FirebaseApp } from "firebase/app";
 import { getAuth, Auth } from "firebase/auth";
 import { getFirestore, Firestore } from "firebase/firestore";
-import { getFunctions, Functions } from "firebase/functions";
+import { getFunctions, Functions, httpsCallable } from "firebase/functions";
 
 // Firebase konfigurace z environment variables
 // DEBUG: Zkontrolovat, jestli se .env načítá
@@ -81,4 +81,17 @@ if (isFirebaseConfigured()) {
 export { auth, db, functions };
 
 // Export app pro případné další použití
+// Export app pro případné další použití
 export default app;
+
+// Helper: Frontend Audit Logger
+export const logFrontendAction = (action: string, targetType: string, targetId: string, details: any = {}) => {
+    if (!functions) return;
+    try {
+        const logFn = httpsCallable(functions, 'logClientEvent');
+        // Fire and forget - don't await
+        logFn({ action, targetType, targetId, details }).catch(e => console.warn('Audit log failed:', e));
+    } catch (e) {
+        console.warn('Audit log init failed:', e);
+    }
+};
